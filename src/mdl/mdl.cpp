@@ -785,8 +785,10 @@ void ParseMDL_v53(char* buffer, temp::rig_t& rig, std::string output_dir, std::s
 					// parse ikrule frames
 					if (ikrules[i].compressedikerrorindex) {
 						if (ikrules[i].end < ikrules[i].start) ikrules[i].end += 1;
-						int32_t numikframes = static_cast<int32_t>(anim.numframes * (std::min({ ikrules[i].end , 1.f }) - ikrules[i].start));
-						ikrule.ikruledata.resize(anim.numframes);
+						// The error track spans the whole rule, including the part that wraps past the
+						// loop point; it is stored at absolute frame iStart + local frame.
+						const int32_t numikframes = static_cast<int32_t>((ikrules[i].end - ikrules[i].start) * (anim.numframes - 1) + 0.5f) + 1;
+						ikrule.ikruledata.resize(std::max(anim.numframes, ikrules[i].iStart + numikframes));
 						
 						auto* frameshdr = reinterpret_cast<r2::mstudiocompressedikerror_t*>((char*)&ikrules[i] + ikrules[i].compressedikerrorindex);
 						for (int frame = 0; frame < numikframes; frame++) {

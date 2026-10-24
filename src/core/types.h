@@ -169,6 +169,10 @@ namespace temp {
 		bool reencode = false; // decoded tracks were edited; the source payload no longer describes them
 
 		std::vector <animdata_t> animdata;
+		// Per bone, the RLE::BONEPOS/BONEROT/BONESCALE channels the payload encodes;
+		// every other channel holds the rig base it was initialized with.
+		std::vector<uint8_t> tracked;
+		bool trackedValid = false;
 		std::vector<temp::ikrule_t> ikrules{};
 		framemovement_t movement{};
 		void InitData(const temp::rig_t& rig, bool badditive);
@@ -370,6 +374,8 @@ inline void temp::animdesc_t::InitData(const temp::rig_t& rig, bool badditive) {
 	const Vector3 one(1, 1, 1);
 	const uint16_t numbones = uint16_t(rig.bones.size());
 	animdata.resize(numbones);
+	tracked.assign(numbones, 0);
+	trackedValid = false;
 
 	for (int i = 0; i < numbones; ++i) {
 		auto& ad = animdata[i];

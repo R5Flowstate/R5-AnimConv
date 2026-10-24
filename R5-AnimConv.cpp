@@ -49,7 +49,8 @@ bool g_KeepStartPos = false;
 //   u16 len+label (empty keeps the source),
 //   INJ1: one clip for every blend slot
 //   INJ2: u32 numclips (1 = every slot, else one per slot), each {u32 numframes, f32 fps, frames}
-//   frames = numframes*numbones*(pos xyz, RadianEuler xyz) f32,
+//   INJ3: INJ2, and each clip ends with u32 hasMovement [+ numframes*(x,y,z,yaw) f32 cumulative root motion]
+//   frames = numframes*numbones*(pos xyz, RadianEuler xyz) f32 (local deltas for an additive anim),
 //   u32 hasEvents, u32 numevents, numevents*{f32 cycle, i32 event, i32 type, u16 len+name, u16 len+options}
 bool g_Inject = false;
 std::string g_RigName;
@@ -62,7 +63,7 @@ static bool InjectSequence(temp::rig_t& rig, temp::Sequence& seq) {
 	float inj1fps = 0.f;
 	int32_t actweight = 0;
 	rd(&magic, 4);
-	if (magic != 'INJ1' && magic != 'INJ2') Error("bad .inj magic for '%s'\n", seq.path.c_str());
+	if (magic != 'INJ1' && magic != 'INJ2' && magic != 'INJ3') Error("bad .inj magic for '%s'\n", seq.path.c_str());
 	if (magic == 'INJ1') { rd(&inj1frames, 4); rd(&inj1fps, 4); }
 	rd(&numbones, 4); rd(&actweight, 4);
 	uint16_t labelLen = 0;
@@ -71,7 +72,7 @@ static bool InjectSequence(temp::rig_t& rig, temp::Sequence& seq) {
 	if (labelLen) rd(label.data(), labelLen);
 	if (numbones != rig.bones.size())
 		Error("bad .inj for '%s' (bones %u vs rig %zu)\n", seq.path.c_str(), numbones, rig.bones.size());
-	if (magic == 'INJ2') rd(&numclips, 4);
+	if (magic != 'INJ1') rd(&numclips, 4);
 	if (numclips != 1 && numclips != seq.anims.size())
 		Error("'%s': .inj has %u clips for %zu blend slots\n", seq.path.c_str(), numclips, seq.anims.size());
 
@@ -79,7 +80,7 @@ static bool InjectSequence(temp::rig_t& rig, temp::Sequence& seq) {
 	for (auto& clip : clips) {
 		uint32_t numframes = inj1frames;
 		float fps = inj1fps;
-		if (magic == 'INJ2') { rd(&numframes, 4); rd(&fps, 4); }
+		if (magic != 'INJ1') { rd(&numframes, 4); rd(&fps, 4); }
 		if (!numframes) Error("'%s': empty clip in .inj\n", seq.path.c_str());
 		clip.fps = fps;
 		clip.numframes = (int32_t)numframes;
@@ -93,6 +94,21 @@ static bool InjectSequence(temp::rig_t& rig, temp::Sequence& seq) {
 				clip.animdata[b].rot[i] = Vector3(fr[3], fr[4], fr[5]);
 				clip.animdata[b].scl[i] = rig.bones[b].scl;
 			}
+		uint32_t hasMovement = 0;
+		if (magic == 'INJ3') rd(&hasMovement, 4);
+		if (hasMovement) {
+			clip.movement.movementdata.resize(numframes);
+			for (uint32_t i = 0; i < numframes; i++) {
+				rd(fr, 16);
+				clip.movement.movementdata[i] = Vector4{ fr[0], fr[1], fr[2], fr[3] };
+			}
+			clip.movement.sectionframes = (int)numframes;
+			for (int idx = 0; idx < 4; idx++) {
+				float mx = 0.f;
+				for (const auto& v : clip.movement.movementdata) mx = std::max(mx, std::fabs(v[idx]));
+				clip.movement.scale[idx] = std::max(mx, 1e-3f) / 32767.f;
+			}
+		}
 	}
 
 	uint32_t hasEvents = 0, numevents = 0;
@@ -112,13 +128,17 @@ static bool InjectSequence(temp::rig_t& rig, temp::Sequence& seq) {
 	for (size_t a = 0; a < seq.anims.size(); a++) {
 		auto& anim = seq.anims[a];
 		const auto& clip = clips[numclips == 1 ? 0 : a];
-		if (anim.IsAdditive()) Error("'%s' is additive; .inj frames are absolute\n", seq.path.c_str());
 		anim.fps = clip.fps;
 		anim.numframes = clip.numframes;
 		anim.sectionframes = 0;
 		anim.animdata = clip.animdata;
+		// additive anims take the .inj frames as local deltas (rest scale 1)
+		if (anim.IsAdditive())
+			for (auto& ad : anim.animdata) std::fill(ad.scl.begin(), ad.scl.end(), Vector3(1, 1, 1));
 		anim.ikrules.clear();
-		anim.movement = {};
+		anim.movement = clip.movement;
+		if (clip.movement.sectionframes) anim.flags |= r5::ANIM_FRAMEMOVEMENT;
+		else anim.flags &= ~r5::ANIM_FRAMEMOVEMENT;
 		if (!(seq.flags & 0x1)) anim.flags &= ~0x1; // a looping seq (sprint) keeps looping anims
 		anim.reencode = true;
 	}
@@ -216,9 +236,29 @@ static bool LoadTargetRig(const temp::rig_t& rig, const std::string& in_dir, Tar
 static void RemapRigToTarget(temp::rig_t& rig, const TargetRig_t& target) {
 	// Source payloads encode against the source base pose, so every clip is
 	// re-encoded against the target base even when the bone order already matches.
-	for (auto& seq : rig.sequences)
-		for (auto& anim : seq.anims)
+	// A channel the payload never encodes means "the rig base" on both engines, so
+	// it takes the target base rather than the source one (S30 legend rigs store
+	// the core-rig bones as 1/100 placeholders).
+	const int srcBones = (int)rig.bones.size();
+	int untracked = 0;
+	for (auto& seq : rig.sequences) {
+		for (auto& anim : seq.anims) {
 			anim.reencode = true;
+			if (seq.IsAdditive() || !anim.trackedValid || anim.asqdStub)
+				continue;
+			for (int i = 0; i < srcBones && i < (int)anim.animdata.size() && i < (int)anim.tracked.size(); i++) {
+				const int t = target.identity ? i : target.map[i];
+				if (t < 0)
+					continue;
+				const temp::bone_t& base = target.rig.bones[t];
+				auto& ad = anim.animdata[i];
+				if (!(anim.tracked[i] & r5::RLE::BONEPOS))   { std::fill(ad.pos.begin(), ad.pos.end(), base.pos); untracked++; }
+				if (!(anim.tracked[i] & r5::RLE::BONEROT))   std::fill(ad.rot.begin(), ad.rot.end(), base.rot);
+				if (!(anim.tracked[i] & r5::RLE::BONESCALE)) std::fill(ad.scl.begin(), ad.scl.end(), base.scl);
+			}
+		}
+	}
+	print("[+] %s: %d untracked position channels take the target rig base\n", rig.name.c_str(), untracked);
 
 	if (target.identity) {
 		rig.bones      = target.rig.bones;
@@ -337,6 +377,43 @@ static const CollapsePose_t* FindCollapsePose(const std::string& param, const st
 		if (!found) found = &cp;
 	}
 	return found;
+}
+
+// Blend dimensions index the rig's pose-parameter table, and later builds insert parameters
+// mid-table (velocity_forward / velocityForward), so a retargeted clip re-indexes each blend by
+// name onto the target rig. A blend on a parameter the target rig lacks must be collapsed first.
+static bool g_PoseParamError = false;
+
+static void RemapPoseParamsToTarget(temp::rig_t& rig, const TargetRig_t& target) {
+	std::unordered_map<std::string, int> targetIndex;
+	for (int i = 0; i < (int)target.rig.poseparams.size(); i++)
+		targetIndex[target.rig.poseparams[i].name] = i;
+
+	int remapped = 0;
+	for (auto& seq : rig.sequences) {
+		for (int d = 0; d < 2; d++) {
+			const int pi = seq.paramindex[d];
+			if (pi < 0)
+				continue;
+			const std::string name = pi < (int)rig.poseparams.size() ? rig.poseparams[pi].name : std::string();
+			auto it = targetIndex.find(name);
+			if (it != targetIndex.end()) {
+				if (it->second != pi) remapped++;
+				seq.paramindex[d] = it->second;
+				continue;
+			}
+			if (seq.groupsize[d] <= 1) {
+				seq.paramindex[d] = -1;
+				continue;
+			}
+			printf("[!] Error: %s blends on pose parameter '%s' that the target rig lacks -- pass -collapsepose %s=<value>\n",
+				seq.name.c_str(), name.c_str(), name.c_str());
+			g_PoseParamError = true;
+		}
+	}
+	if (remapped)
+		print("[+] %s: %d blend dimensions re-indexed onto the target rig's pose parameters\n", rig.name.c_str(), remapped);
+	rig.poseparams = target.rig.poseparams;
 }
 
 static void CollapsePoseParams(temp::rig_t& rig) {
@@ -461,6 +538,7 @@ static int RunRseqMode(const std::string& input_path) {
 		if (g_Inject) for (auto& seq : rig.sequences) InjectSequence(rig, seq);
 		if (!g_RigName.empty()) rig.name = g_RigName;
 		CollapsePoseParams(rig);
+		if (target.loaded) RemapPoseParamsToTarget(rig, target);
 		if (g_NoScale) DropScaleTracks(rig);
 
 		if (!g_DumpRig.empty()) DumpRig(rig, g_DumpRig);
@@ -497,7 +575,7 @@ static int RunRseqMode(const std::string& input_path) {
 #endif // _DEBUG
 
 	if (!g_NoPause) system("pause");
-	return 0;
+	return g_PoseParamError ? 2 : 0;
 }
 
 static int RunMdlMode(const std::string& input_mdl, const std::string& override_rrig_path, const std::string& override_rseq_path) {

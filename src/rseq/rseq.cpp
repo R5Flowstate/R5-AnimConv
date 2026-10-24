@@ -57,6 +57,7 @@ static void PopulateSeqCommon(temp::Sequence& seq, const TSeqDesc* pSeqDesc, con
 }
 
 static void ParseRLESection(const char* pBoneFlagArray, int numbones, uint32_t bfa_size, uint32_t sectionbaseframe, uint32_t sectionframes, temp::animdesc_t& anim, bool sixBit = false) {
+    anim.trackedValid = true;
     for (uint32_t localframe = 0; localframe < sectionframes; localframe++) {
         const uint32_t frame = sectionbaseframe + localframe;
         auto* pTrack = PTR_FROM_IDX(anim::mstudio_rle_anim_t, pBoneFlagArray, bfa_size);
@@ -73,6 +74,8 @@ static void ParseRLESection(const char* pBoneFlagArray, int numbones, uint32_t b
             Vector3& trackscl = anim.animdata[bone].scl[frame];
 
             if (boneFlags & (RLE::BONEDATA | 0x8)) {
+                if (bone < (int)anim.tracked.size())
+                    anim.tracked[bone] |= boneFlags & RLE::BONEDATA;
                 auto* pTrackData = PTR_FROM_IDX(uint16_t, pTrack, sizeof(anim::mstudio_rle_anim_t));
                 if (boneFlags & RLE::BONEPOS)   RLE::CalcBonePosition  (*pTrack, &pTrackData, trackpos, localframe);
                 if (boneFlags & RLE::BONEROT)   RLE::CalcBoneQuaternion(*pTrack, &pTrackData, trackrot, localframe);
@@ -1675,6 +1678,36 @@ void WriteRSEQ_v11(temp::rig_t& rig) {
                                 WriteAnimData(pData, ikrule.ikruledata.rot, ikstartframe, endframe, idx, ikrule.scale[idx + 3]);
                             }
                             ikstartframe += sectionframes;
+                        }
+                    }
+
+                    // IK_GROUND rules are sampled from the uncompressed error array: the v11 runtime
+                    // indexes ikerrorindex + 28 * (frame - iStart) and only falls back to the compressed
+                    // track when that pointer is null, so a zero ikerrorindex reads near-null memory.
+                    // One record per frame plus the frame after the last, for interpolation.
+                    for (int i = 0; i < (int)anim.ikrules.size(); i++) {
+                        const temp::ikrule_t& ikrule = anim.ikrules[i];
+                        if (ikrule.type != 3)
+                            continue;
+
+                        while ((pData - (char*)&v11Ikrule[i]) & 3)
+                            *pData++ = 0;
+                        pData = EmitShortOffset(pData, &v11Ikrule[i], v11Ikrule[i].ikerrorindex);
+
+                        // ikruledata is stored at absolute frame iStart + local frame.
+                        const int have = static_cast<int>(std::min(ikrule.ikruledata.pos.size(), ikrule.ikruledata.rot.size()));
+                        const int count = std::max(std::max(anim.numframes, 1), have - ikrule.iStart) + 1;
+                        for (int f = 0; f < count; f++) {
+                            Vector3 pos{};
+                            Quaternion q{ 0.f, 0.f, 0.f, 1.f };
+                            if (have > 0) {
+                                const int src = std::clamp(ikrule.iStart + f, 0, have - 1);
+                                pos = ikrule.ikruledata.pos[src];
+                                AngleQuaternion(ikrule.ikruledata.rot[src], q);
+                            }
+                            memcpy(pData, &pos, sizeof(Vector3));
+                            memcpy(pData + sizeof(Vector3), &q, sizeof(Quaternion));
+                            pData += sizeof(Vector3) + sizeof(Quaternion);
                         }
                     }
                 }

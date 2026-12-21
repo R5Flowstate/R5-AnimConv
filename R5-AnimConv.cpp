@@ -19,6 +19,18 @@ std::unordered_set<std::string> g_SnapBones;
 // -noscale: write no scale tracks. S30 stores 0 scale on helper bones that S21 arms
 // skin to; an additive layer then collapses those vertices.
 bool g_NoScale = false;
+// -label path|stem: write each sequence label as its input path relative to the
+// input directory, or as the bare file stem. S30 resolves a short name to the
+// sequence's asset name and then matches labels; the S3 dedi only matches labels.
+std::string g_LabelMode;
+
+static void RelabelSequences(temp::rig_t& rig, const std::string& in_dir) {
+	for (auto& seq : rig.sequences) {
+		const std::filesystem::path path(seq.path);
+		seq.name = g_LabelMode == "stem" ? path.stem().string()
+			: std::filesystem::relative(path, in_dir).generic_string();
+	}
+}
 
 static void DropScaleTracks(temp::rig_t& rig) {
 	const Vector3 one(1, 1, 1);
@@ -225,6 +237,48 @@ static bool LoadTargetRig(const temp::rig_t& rig, const std::string& in_dir, Tar
 	print("[+] %s: target rig %d bones (%d dropped, %d target-only, order %s)\n", rig.name.c_str(),
 		(int)out.rig.bones.size(), dropped, (int)out.rig.bones.size() - (srcCount - dropped), out.identity ? "same" : "differs");
 	return true;
+}
+
+// The engine finds an autolayer's target sequence by a case-insensitive binary search over the
+// rig's sequence names, so a rig lists its sequences sorted by asset path. Sequence indices the
+// rig and its clips store (node transitions, nextseq, autolayer iSequence) follow the new order.
+static void SortRigSequences(temp::rig_t& rig, bool bRemapSequenceFields) {
+	std::vector<int> kept;
+	std::vector<int> writtenOf(rig.rseqpaths.size(), -1);
+	for (int i = 0; i < (int)rig.rseqpaths.size(); i++) {
+		if (rig.rseqpaths[i] == "df5") continue;
+		writtenOf[i] = (int)kept.size();
+		kept.push_back(i);
+	}
+	auto key = [](std::string s) {
+		std::replace(s.begin(), s.end(), '\\', '/');
+		for (char& c : s) c = (char)tolower((unsigned char)c);
+		return s;
+	};
+	std::vector<int> order(kept.size());
+	for (int i = 0; i < (int)order.size(); i++) order[i] = i;
+	std::stable_sort(order.begin(), order.end(), [&](int a, int b) {
+		return key(rig.rseqpaths[kept[a]]) < key(rig.rseqpaths[kept[b]]);
+	});
+	std::vector<int> newOfWritten(kept.size());
+	for (int n = 0; n < (int)order.size(); n++) newOfWritten[order[n]] = n;
+	auto remap = [&](int raw) {
+		return (raw >= 0 && raw < (int)writtenOf.size() && writtenOf[raw] >= 0) ? newOfWritten[writtenOf[raw]] : raw;
+	};
+
+	for (auto& node : rig.nodes)
+		for (auto& nd : node.nodedatas)
+			nd.seq = static_cast<uint16_t>(remap(nd.seq));
+	if (bRemapSequenceFields) {
+		for (auto& seq : rig.sequences) {
+			if (seq.nextseq) seq.nextseq = remap(seq.nextseq);
+			for (auto& al : seq.autolayers) al.iSequence = static_cast<int16_t>(remap(al.iSequence));
+		}
+	}
+	std::vector<std::string> sorted;
+	sorted.reserve(order.size());
+	for (int n : order) sorted.push_back(rig.rseqpaths[kept[n]]);
+	rig.rseqpaths = std::move(sorted);
 }
 
 // Re-index every bone-indexed table of the parsed rig onto the target rig's bone
@@ -533,6 +587,7 @@ static int RunRseqMode(const std::string& input_path) {
 			parser->second.rseq(in_dir, rig);
 		}
 
+		if (!g_LabelMode.empty()) RelabelSequences(rig, in_dir);
 		if (target.loaded) RemapRigToTarget(rig, target);
 		if (target.loaded && g_SnapConstPos) SnapConstantPositions(rig);
 		if (g_Inject) for (auto& seq : rig.sequences) InjectSequence(rig, seq);
@@ -549,6 +604,7 @@ static int RunRseqMode(const std::string& input_path) {
 	}
 
 		/* WRITE */ {
+			if (std::filesystem::path(rig.name).extension() != ".rmdl") SortRigSequences(rig, false);
 			/* WRITE RRIG */ {
 				if (std::filesystem::path(rig.name).extension() != ".rmdl") writer->second.rrig(g_Outpath.empty() ? in_dir + "/conv" : g_Outpath, rig);
 				if (rig.rseqpaths.empty()) continue;
@@ -629,6 +685,8 @@ static int RunMdlMode(const std::string& input_mdl, const std::string& override_
 	if (!g_DumpTracks.empty())
 		DumpTracks(rig, g_DumpTracks);
 
+	SortRigSequences(rig, true);
+
 	/* WRITE RRIG/RSEQ */
 	print("\n\nWriting %s\n", rig.name.c_str());
 	writer->second.rrig(output_dir, rig);
@@ -691,6 +749,7 @@ int main(int argc, char* argv[]) {
 		ARG_BOOL("-noscale", g_NoScale);
 		ARG_BOOL("-inject", g_Inject);
 		ARG_VAL("-rigname", g_RigName, "[!] Error: -rigname requires a rig path.\n");
+		ARG_VAL("-label", g_LabelMode, "[!] Error: -label requires path or stem.\n");
 		if (arg == "-snapbones") {
 			if (++i >= argc) {
 				printf("[!] Error: -snapbones requires a comma-separated bone list.\n");

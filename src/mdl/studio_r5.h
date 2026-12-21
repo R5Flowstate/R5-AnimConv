@@ -116,14 +116,14 @@ namespace r5 {
 
 			struct mstudioautolayer_t {
 				uint64_t guidSequence;
-				int16_t iSequence;
-				int16_t iPose;
+				int32_t iPose;
 				int32_t flags;
 				float start;
 				float peak;
 				float tail;
 				float end;
 			};
+			static_assert(sizeof(mstudioautolayer_t) == 32);
 
 			struct mstudioactivitymodifier_t {
 				int32_t sznameindex;
@@ -1662,5 +1662,83 @@ namespace r5 {
 			uint16_t qalignmentindex;
 			uint16_t scaleindex;
 		};
+	};
+
+	// S30 (mdl_ v20 / arig v7): the v19 header with u16[8] inserted before groupHeaderOffset (244 B).
+	namespace v30 {
+		struct studiohdr_t {
+			int32_t flags;
+			int32_t checksum;
+			uint16_t sznameindex;
+			char name[33];
+			uint8_t surfacepropLookup;
+			float mass;
+			int32_t contents;
+			uint16_t hitboxsetindex;
+			uint8_t numhitboxsets;
+			uint8_t illumpositionattachmentindex;
+			Vector3 illumposition;
+			Vector3 hull_min;
+			Vector3 hull_max;
+			Vector3 view_bbmin;
+			Vector3 view_bbmax;
+			uint16_t boneCount;
+			uint16_t boneHdrOffset;
+			uint16_t boneDataOffset;
+			uint16_t numlocalseq;
+			uint16_t localseqindex;
+			uint16_t unk_7E[2];
+			char activitylistversion;
+			uint8_t numlocalattachments;
+			uint16_t localattachmentindex;
+			uint16_t numlocalnodes;
+			uint16_t localnodenameindex;
+			uint16_t localNodeDataOffset;
+			uint16_t numikchains;
+			uint16_t ikchainindex;
+			uint16_t numtextures;
+			uint16_t textureindex;
+			uint16_t numskinref;
+			uint16_t numskinfamilies;
+			uint16_t skinindex;
+			uint16_t numbodyparts;
+			uint16_t bodypartindex;
+			uint16_t uiPanelCount;
+			uint16_t uiPanelOffset;
+			uint16_t numlocalposeparameters;
+			uint16_t localposeparamindex;
+			uint16_t surfacepropindex;
+			uint16_t keyvalueindex;
+			uint16_t virtualModel;
+			uint16_t meshCount;
+			uint16_t bonetablebynameindex;
+			uint16_t boneStateOffset;
+			uint16_t boneStateCount;
+			uint16_t lodBoneStateCount[8]; // LOD 0 = all bone states; zero for rigs
+			uint16_t groupHeaderOffset;
+			uint16_t groupHeaderCount;
+			uint16_t lodOffset;
+			uint16_t lodCount;
+			float fadeDistance;
+			float gathersize;
+			uint16_t numsrcbonetransform;
+			uint16_t srcbonetransformindex;
+			uint16_t sourceFilenameOffset;
+			uint16_t linearboneindex;
+			uint16_t procBoneOffset;
+			uint16_t linearProcBoneOffset;
+			uint16_t boneFollowerCount;
+			uint16_t boneFollowerOffset;
+			uint16_t bvhOffset;
+			char bvhUnk[2];
+			uint16_t unkDataCount;
+			uint16_t unkDataOffset;
+			uint16_t unkStrcOffset;
+			int32_t unk_E0;
+		};
+
+		static_assert(sizeof(studiohdr_t) == 244);
+		static_assert(offsetof(studiohdr_t, fadeDistance) == 204);
+		static_assert(offsetof(studiohdr_t, linearboneindex) == 218);
 	};
 }

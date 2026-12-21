@@ -49,5 +49,6 @@ static const std::unordered_map<std::string, ParserSet> Parsers = {
 
 static const std::unordered_map<std::string, WriterSet> Writers = {
 	{"3",  {WriteRRIG_v8,  WriteRSEQ_v7}},
-	{"21", {WriteRRIG_v17, WriteRSEQ_v11}}
+	{"21", {WriteRRIG_v17, WriteRSEQ_v11}},
+	{"30", {WriteRRIG_v30, WriteRSEQ_v13}}
 };

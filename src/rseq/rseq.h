@@ -117,6 +117,7 @@ void WriteCompressedAnim(char*& pData, uint8_t type, int N, const int16_t* qv_bl
 
 void WriteRSEQ_v7(temp::rig_t& rig);
 void WriteRSEQ_v11(temp::rig_t& rig);
+void WriteRSEQ_v13(temp::rig_t& rig);
 
 void DumpTracks(const temp::rig_t& rig, const std::string& outdir);
 

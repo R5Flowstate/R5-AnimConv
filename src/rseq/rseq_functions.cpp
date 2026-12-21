@@ -66,10 +66,11 @@ int GetSectionLength(const TAnimDesc& animdesc, const int section, const int num
         const bool isDP = (animdesc.flags & r5::ANIM_DATAPOINT) != 0;
 
         if (sectionstallframes && section == 0) return sectionstallframes;
+        if (!isDP && section == (numSections - 1)) return 1;
 
         const int sectionbase = section - ((bool)sectionstallframes | isDP);
         const int frameoffset = sectionstallframes + sectionbase * animdesc.sectionframes;
-        const int remainingframes = animdesc.numframes - frameoffset ;
+        const int remainingframes = animdesc.numframes - frameoffset - (isDP ? 0 : 1);
 
         return (remainingframes <= animdesc.sectionframes) ? remainingframes : animdesc.sectionframes;
     }
@@ -104,8 +105,7 @@ int GetSectionCount(const TAnimDesc& animdesc) {
         const int useStall = animdesc.sectionstallframes ? 1 : 0;
         const int base     = (animdesc.numframes - animdesc.sectionstallframes - 1) / animdesc.sectionframes;
 
-        if constexpr(std::is_same_v<TAnimDesc, r5::anim::v121::mstudioanimdesc_t> ||
-                     std::is_same_v<TAnimDesc, r5::anim::v13::mstudioanimdesc_t>) return base + useTrail + useStall;
+        // Total sections; the v12.1+ table omits section 0 (always at offset 0), so it holds count - 1 entries.
         return base + useTrail + useStall + 1;
     }
     return 0;
@@ -917,8 +917,7 @@ void ParseAutoLayer(const TSeqDesc* pSeqDesc, temp::Sequence& seq) {
         for (int i = 0; i < pSeqDesc->numautolayers; i++) {
             temp::autolayer_t autolayer{};
             autolayer.guidSequence = pAutolayer[i].guidSequence;
-            autolayer.iSequence = pAutolayer[i].iSequence;
-            autolayer.iPose = pAutolayer[i].iPose;
+            autolayer.iPose = static_cast<int16_t>(pAutolayer[i].iPose);
             autolayer.flags = pAutolayer[i].flags;
             autolayer.start = pAutolayer[i].start;
             autolayer.peak = pAutolayer[i].peak;

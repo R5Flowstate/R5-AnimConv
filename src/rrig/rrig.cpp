@@ -438,8 +438,7 @@ void ParseRRIG_v19(char* buffer, temp::rig_t& rig) {
 	ParseRRIG_v16_ikchains(buffer, rig, pRigHdr->numikchains, pRigHdr->ikchainindex);
 }
 
-// S30 (arig v7): same v19 studio header, but the linear bone block moved from
-// linearboneindex (zero) to unkDataOffset, and its flags array is u32/bone
+// S30 (arig v7): v30 studio header; the linear bone flags array is u32/bone
 // (chain: flags, parent, pos, quat, qalign, scale, rot, posetobone).
 static void ParseRRIG_v30_bones(char* buffer, temp::rig_t& rig, uint32_t linearBase, uint32_t boneHdrOffset, uint32_t boneDataOffset, uint32_t bonetablebynameindex) {
 	rig.bones.resize(rig.hdr.numbones);
@@ -471,17 +470,17 @@ static void ParseRRIG_v30_bones(char* buffer, temp::rig_t& rig, uint32_t linearB
 		rig.bones[i].surfacepropLookup = pBones[i].surfacepropLookup;
 	}
 
-	//bone by name
-	auto* bonebyname = reinterpret_cast<uint8_t*>(buffer + bonetablebynameindex);
+	//bone by name (u16 per bone in S30)
+	auto* bonebyname = reinterpret_cast<uint16_t*>(buffer + bonetablebynameindex);
 	rig.bonebyname.resize(rig.hdr.numbones);
 	for (int i = 0; i < rig.hdr.numbones; i++) {
-		rig.bonebyname[i] = bonebyname[i];
+		rig.bonebyname[i] = static_cast<uint8_t>(bonebyname[i]);
 	}
 }
 
 void ParseRRIG_v30(char* buffer, temp::rig_t& rig) {
 	// Header
-	auto* pRigHdr = reinterpret_cast<r5::v19::studiohdr_t*>(buffer);
+	auto* pRigHdr = reinterpret_cast<r5::v30::studiohdr_t*>(buffer);
 	rig.name = STRING_FROM_IDX(pRigHdr, pRigHdr->sznameindex);
 	rig.hdr.illumposition = pRigHdr->illumposition;
 	rig.hdr.hull_min = pRigHdr->hull_min;
@@ -497,7 +496,7 @@ void ParseRRIG_v30(char* buffer, temp::rig_t& rig) {
 	rig.hdr.gathersize = pRigHdr->gathersize;
 	rig.hdr.surfaceprop = STRING_FROM_IDX(pRigHdr, pRigHdr->surfacepropindex);
 
-	ParseRRIG_v30_bones(buffer, rig, OFFSET(pRigHdr->unkDataOffset), pRigHdr->boneHdrOffset, pRigHdr->boneDataOffset, pRigHdr->bonetablebynameindex);
+	ParseRRIG_v30_bones(buffer, rig, OFFSET(pRigHdr->linearboneindex), pRigHdr->boneHdrOffset, pRigHdr->boneDataOffset, pRigHdr->bonetablebynameindex);
 	ParseRRIG_v16_hitboxes(buffer, rig, pRigHdr->numhitboxsets, pRigHdr->hitboxsetindex);
 	ParseRRIG_v16_nodes(buffer, rig, pRigHdr->numlocalnodes, pRigHdr->localnodenameindex, pRigHdr->localNodeDataOffset);
 	ParseRRIG_v16_poseparams(buffer, rig, pRigHdr->numlocalposeparameters, pRigHdr->localposeparamindex);
@@ -920,6 +919,245 @@ void WriteRRIG_v17(std::string output_dir, const temp::rig_t& rig) {
 	pData = EmitShortOffset(pData, pLinear, pLinear->scaleindex);
 	for (int i = 0; i < nLinear; i++) reinterpret_cast<Vector3*>(pData)[i] = rig.bones[i].scl;
 	pData += sizeof(Vector3) * nLinear;
+
+	ALIGN4(pData);
+
+	std::filesystem::path temp_model_dir = rig.name;
+	std::filesystem::create_directories(output_dir + "\\" + temp_model_dir.parent_path().string());
+	std::ofstream outRrig(output_dir + "\\" + rig.name, std::ios::out | std::ios::binary);
+	outRrig.write(pBase, pData - pBase);
+	std::vector<char>().swap(buffer);
+	stringTables.Init();
+}
+
+void WriteRRIG_v30(std::string output_dir, const temp::rig_t& rig) {
+	std::vector<char> buffer(8 * 1024 * 1024, 0);
+	char* pBase = buffer.data();
+	char* pData = pBase;
+	temp::StringTable<uint16_t> stringTables{};
+	stringTables.Init();
+
+	auto* pRigHdr = reinterpret_cast<r5::v30::studiohdr_t*>(pData);
+
+	pRigHdr->flags = rig.hdr.flags;
+	pRigHdr->checksum = 0;
+	strncpy_s(pRigHdr->name, 33, rig.name.c_str() + std::max<int>(0, (int)rig.name.size() - 37), _TRUNCATE);
+	pRigHdr->mass = rig.hdr.mass;
+	pRigHdr->contents = rig.hdr.contents;
+	pRigHdr->illumposition = rig.hdr.illumposition;
+	pRigHdr->hull_min = rig.hdr.hull_min;
+	pRigHdr->hull_max = rig.hdr.hull_max;
+	pRigHdr->view_bbmin = rig.hdr.view_bbmin;
+	pRigHdr->view_bbmax = rig.hdr.view_bbmax;
+	pRigHdr->boneCount = static_cast<uint16_t>(rig.hdr.numbones);
+	pRigHdr->activitylistversion = static_cast<char>(rig.hdr.activitylistversion);
+	pRigHdr->fadeDistance = rig.hdr.defaultFadeDist;
+	pRigHdr->gathersize = rig.hdr.gathersize;
+	pRigHdr->surfacepropLookup = 0;
+	pRigHdr->illumpositionattachmentindex = 0;
+	pRigHdr->numlocalseq = 0;
+	pRigHdr->localseqindex = 0;
+	pRigHdr->numlocalattachments = 0;
+	pRigHdr->numtextures = 0;
+	pRigHdr->numskinref = 0;
+	pRigHdr->numskinfamilies = 0;
+	pRigHdr->numbodyparts = 0;
+	pRigHdr->uiPanelCount = 0;
+	pRigHdr->numsrcbonetransform = 0;
+	pRigHdr->unk_E0 = 0;
+	pData += sizeof(r5::v30::studiohdr_t);
+
+	stringTables.Add(pRigHdr, &pRigHdr->sznameindex, rig.name);
+	stringTables.Add(pRigHdr, &pRigHdr->surfacepropindex, rig.hdr.surfaceprop);
+
+	// BoneHdrs
+	pData = EmitShortOffset(pData, pBase, pRigHdr->boneHdrOffset);
+	auto* pBoneHdrs = reinterpret_cast<r5::v16::mstudiobonehdr_t*>(pData);
+	for (int i = 0; i < pRigHdr->boneCount; i++) {
+		auto& bone = rig.bones[i];
+		stringTables.Add(&pBoneHdrs[i], &pBoneHdrs[i].sznameindex, bone.name);
+		pBoneHdrs[i].contents = bone.contents;
+		pBoneHdrs[i].surfacepropLookup = static_cast<uint8_t>(bone.surfacepropLookup);
+		pBoneHdrs[i].physicsbone = static_cast<uint16_t>(bone.physicsbone);
+		pBoneHdrs[i].unk_4 = 0;
+		pBoneHdrs[i].surfacepropidx = 0;
+		stringTables.Add(&pBoneHdrs[i], &pBoneHdrs[i].surfacepropidx, bone.surfaceprop);
+	}
+	pData += pRigHdr->boneCount * sizeof(r5::v16::mstudiobonehdr_t);
+
+	// Hitboxsets
+	pRigHdr->numhitboxsets = static_cast<uint8_t>(rig.hitboxsets.size());
+	pData = EmitShortOffset(pData, pBase, pRigHdr->hitboxsetindex);
+	auto* pHitboxsets = reinterpret_cast<r5::v16::mstudiohitboxset_t*>(pData);
+	for (int i = 0; i < pRigHdr->numhitboxsets; i++) {
+		stringTables.Add(&pHitboxsets[i], &pHitboxsets[i].sznameindex, rig.hitboxsets[i].name);
+		pHitboxsets[i].numhitboxes = static_cast<uint16_t>(rig.hitboxsets[i].hitboxes.size());
+		pData += sizeof(r5::v16::mstudiohitboxset_t);
+	}
+
+	for (int i = 0; i < pRigHdr->numhitboxsets; i++) {
+		pData = EmitShortOffset(pData, &pHitboxsets[i], pHitboxsets[i].hitboxindex);
+		auto* pHitboxes = reinterpret_cast<r5::v16::mstudiobbox_t*>(pData);
+		for (int j = 0; j < pHitboxsets[i].numhitboxes; j++) {
+			auto& hitbox = rig.hitboxsets[i].hitboxes[j];
+			stringTables.Add(&pHitboxes[j], &pHitboxes[j].szhitboxnameindex, hitbox.name);
+			stringTables.Add(&pHitboxes[j], &pHitboxes[j].hitdataGroupOffset, hitbox.hitdataGroupOffset);
+			pHitboxes[j].bone = static_cast<int16_t>(hitbox.bone);
+			pHitboxes[j].group = static_cast<int16_t>(hitbox.group);
+			pHitboxes[j].bbmin = hitbox.bbmin;
+			pHitboxes[j].bbmax = hitbox.bbmax;
+			pData += sizeof(r5::v16::mstudiobbox_t);
+		}
+	}
+
+	// Bonebynames: S30 stores the sorted bone lookup as u16 per bone (v19 used u8).
+	pData = EmitShortOffset(pData, pBase, pRigHdr->bonetablebynameindex);
+	auto* pBonebynames = reinterpret_cast<uint16_t*>(pData);
+	for (int i = 0; i < pRigHdr->boneCount; i++)
+		pBonebynames[i] = rig.bonebyname[i];
+	pData += sizeof(uint16_t) * pRigHdr->boneCount;
+	ALIGN4(pData);
+
+	// Attachments
+	pData = EmitShortOffset(pData, pBase, pRigHdr->localattachmentindex);
+
+	// Nodenames
+	pRigHdr->numlocalnodes = static_cast<uint16_t>(rig.nodes.size());
+	pData = EmitShortOffset(pData, pBase, pRigHdr->localnodenameindex);
+	auto* pNodenames = reinterpret_cast<uint16_t*>(pData);
+	for (int i = 0; i < pRigHdr->numlocalnodes; i++) {
+		stringTables.Add(pNodenames, &pNodenames[i], rig.nodes[i].name);
+	}
+	pData += sizeof(uint16_t) * pRigHdr->numlocalnodes;
+
+	// Nodes
+	pData = EmitShortOffset(pData, pBase, pRigHdr->localNodeDataOffset);
+	auto* pNodeDataIndex = reinterpret_cast<uint16_t*>(pData);
+	pData += sizeof(uint16_t) * pRigHdr->numlocalnodes;
+
+	for (int i = 0; i < pRigHdr->numlocalnodes; i++) {
+		pData = EmitShortOffset(pData, pNodeDataIndex, pNodeDataIndex[i]);
+		uint16_t transitionsCount = static_cast<uint16_t>(rig.nodes[i].nodedatas.size());
+		auto* pNodeCount = reinterpret_cast<uint16_t*>(pData);
+		*pNodeCount = transitionsCount;
+		pData += sizeof(uint16_t);
+
+		for (int j = 0; j < transitionsCount; j++) {
+			auto& nodedata = rig.nodes[i].nodedatas[j];
+			auto* pNodeData = reinterpret_cast<r5::v8::nodedata_t*>(pData);
+
+			int df5 = 0;
+			for (int k = 0; k < nodedata.seq; k++)
+				if (k < rig.rseqpaths.size() && rig.rseqpaths[k] == "df5")
+					df5++;
+
+			pNodeData[j].tonode = nodedata.tonode;
+			pNodeData[j].seq = (nodedata.seq - df5);
+		}
+		pData += sizeof(r5::v8::nodedata_t) * transitionsCount;
+	}
+
+	// Pose parameters
+	pRigHdr->numlocalposeparameters = static_cast<uint16_t>(rig.poseparams.size());
+	pData = EmitShortOffset(pData, pBase, pRigHdr->localposeparamindex);
+	auto* pPoseparams = reinterpret_cast<r5::v16::mstudioposeparamdesc_t*>(pData);
+	for (int i = 0; i < pRigHdr->numlocalposeparameters; i++) {
+		stringTables.Add(&pPoseparams[i], &pPoseparams[i].sznameindex, rig.poseparams[i].name);
+		pPoseparams[i].start = rig.poseparams[i].start;
+		pPoseparams[i].end = rig.poseparams[i].end;
+		pPoseparams[i].flags = static_cast<uint16_t>(rig.poseparams[i].flags);
+		pPoseparams[i].loop = rig.poseparams[i].loop;
+	}
+	pData += sizeof(r5::v16::mstudioposeparamdesc_t) * pRigHdr->numlocalposeparameters;
+
+	// IK chains
+	pRigHdr->numikchains = static_cast<uint16_t>(rig.ikchains.size());
+	pData = EmitShortOffset(pData, pBase, pRigHdr->ikchainindex);
+	auto* pIkchains = reinterpret_cast<r5::v16::mstudioikchain_t*>(pData);
+	for (int i = 0; i < pRigHdr->numikchains; i++) {
+		stringTables.Add(&pIkchains[i], &pIkchains[i].sznameindex, rig.ikchains[i].name);
+		pIkchains[i].linktype = static_cast<uint16_t>(rig.ikchains[i].linktype);
+		pIkchains[i].unk = rig.ikchains[i].unk;
+		pIkchains[i].numlinks = static_cast<uint16_t>(rig.ikchains[i].iklinks.size());
+	}
+	pData += sizeof(r5::v16::mstudioikchain_t) * pRigHdr->numikchains;
+
+	// IK links
+	for (int i = 0; i < pRigHdr->numikchains; i++) {
+		pData = EmitShortOffset(pData, &pIkchains[i], pIkchains[i].linkindex);
+		auto* pIklinks = reinterpret_cast<r5::v8::mstudioiklink_t*>(pData);
+		for (int j = 0; j < pIkchains[i].numlinks; j++) {
+			auto& iklink = rig.ikchains[i].iklinks[j];
+			pIklinks[j].bone = iklink.bone;
+			pIklinks[j].kneeDir = iklink.kneeDir;
+		}
+		pData += sizeof(r5::v8::mstudioiklink_t) * pIkchains[i].numlinks;
+	}
+
+	pData = stringTables.Write(pData);
+
+	ALIGN64(pData);
+	pData = EmitShortOffset(pData, pBase, pRigHdr->boneDataOffset);
+	auto* pBoneDatas = reinterpret_cast<r5::v19::mstudiobonedata_t*>(pData);
+	for (int i = 0; i < pRigHdr->boneCount; i++) {
+		auto& bone = rig.bones[i];
+		pBoneDatas[i].parent = static_cast<int16_t>(bone.parent);
+		pBoneDatas[i].unk_76 = 0;
+		pBoneDatas[i].flags = bone.flags;
+		pBoneDatas[i].collisionIndex = 0;
+		pBoneDatas[i].proctype = static_cast<uint8_t>(bone.proctype);
+		pBoneDatas[i].procindex = static_cast<uint16_t>(bone.procindex);
+	}
+	pData += pRigHdr->boneCount * sizeof(r5::v19::mstudiobonedata_t);
+
+	// S21 takes the default pose of every bone a sequence does not animate from these arrays;
+	// without them the fallback leaves those bones at the parent's origin.
+	ALIGN16(pData);
+	pData = EmitShortOffset(pData, pBase, pRigHdr->linearboneindex);
+	auto* pLinear = reinterpret_cast<r5::v19::mstudiolinearbone_t*>(pData);
+	pLinear->numbones = pRigHdr->boneCount;
+	pData += sizeof(r5::v19::mstudiolinearbone_t);
+	pData = reinterpret_cast<char*>(pLinear) + 20;
+	const int nLinear = pRigHdr->boneCount;
+
+	pData = EmitShortOffset(pData, pLinear, pLinear->flagsindex);
+	for (int i = 0; i < nLinear; i++) reinterpret_cast<uint32_t*>(pData)[i] = static_cast<uint32_t>(rig.bones[i].flags);
+	pData += sizeof(uint32_t) * nLinear;
+
+	ALIGN4(pData);
+	pData = EmitShortOffset(pData, pLinear, pLinear->parentindex);
+	for (int i = 0; i < nLinear; i++) reinterpret_cast<int16_t*>(pData)[i] = static_cast<int16_t>(rig.bones[i].parent);
+	pData += sizeof(int16_t) * nLinear;
+
+	ALIGN4(pData);
+	pData = EmitShortOffset(pData, pLinear, pLinear->posindex);
+	for (int i = 0; i < nLinear; i++) reinterpret_cast<Vector3*>(pData)[i] = rig.bones[i].pos;
+	pData += sizeof(Vector3) * nLinear;
+
+	ALIGN4(pData);
+	pData = EmitShortOffset(pData, pLinear, pLinear->quatindex);
+	for (int i = 0; i < nLinear; i++) reinterpret_cast<Quaternion*>(pData)[i] = rig.bones[i].q;
+	pData += sizeof(Quaternion) * nLinear;
+
+	ALIGN4(pData);
+	pData = EmitShortOffset(pData, pLinear, pLinear->qalignmentindex);
+	for (int i = 0; i < nLinear; i++) reinterpret_cast<Quaternion*>(pData)[i] = rig.bones[i].qAlignment;
+	pData += sizeof(Quaternion) * nLinear;
+
+	ALIGN4(pData);
+	pData = EmitShortOffset(pData, pLinear, pLinear->scaleindex);
+	for (int i = 0; i < nLinear; i++) reinterpret_cast<Vector3*>(pData)[i] = rig.bones[i].scl;
+	pData += sizeof(Vector3) * nLinear;
+
+	ALIGN4(pData);
+	pData = EmitShortOffset(pData, pLinear, pLinear->rotindex);
+	for (int i = 0; i < nLinear; i++) reinterpret_cast<Vector3*>(pData)[i] = rig.bones[i].rot;
+	pData += sizeof(Vector3) * nLinear;
+
+	ALIGN4(pData);
+	pData = EmitShortOffset(pData, pLinear, pLinear->posetoboneindex);
+	for (int i = 0; i < nLinear; i++) reinterpret_cast<Matrix3x4_t*>(pData)[i] = rig.bones[i].poseToBone;
+	pData += sizeof(Matrix3x4_t) * nLinear;
 
 	ALIGN4(pData);
 

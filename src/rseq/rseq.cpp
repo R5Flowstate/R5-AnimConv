@@ -866,7 +866,13 @@ static void ParseOneSeqV13(const char* in_dir_c, const char* file_c, temp::rig_t
                     }
                     anim.asqd = LoadFile(asqdPath);
                     anim.asqdBfa6 = true;
+                    anim.asqdGuid = pAnimDesc->animDataAsset;
                 }
+                anim.srcNumIkRules  = pAnimDesc->numikrules;
+                anim.srcIkRuleIndex = pAnimDesc->ikruleindex;
+                anim.srcAnimDescOffset = animIndexes[anim_iter];
+                anim.srcSectionFrames  = pAnimDesc->sectionframes;
+                anim.srcSectionStall   = pAnimDesc->sectionstallframes;
 
                 anim.name      = STRING_FROM_IDX(pAnimDesc, pAnimDesc->sznameindex);
                 anim.fps       = pAnimDesc->fps;
@@ -950,6 +956,11 @@ static void ParseOneSeqV13(const char* in_dir_c, const char* file_c, temp::rig_t
                             continue;
                         }
 
+                        if (section) {
+                            const char* asqdBase = anim.asqd.buffer.data();
+                            const bool inAsqd = pBFA >= asqdBase && pBFA < asqdBase + anim.asqd.buffer.size();
+                            anim.srcSectionOffsets.push_back(inAsqd ? static_cast<int32_t>(pBFA - asqdBase) : -1);
+                        }
                         ParseRLESection(pBFA, numbones, bfa_size, sectionbaseframe, sectionframes, anim, true);
                         sectionbaseframe += sectionframes;
                     }
@@ -1100,7 +1111,6 @@ void WriteRSEQ_v7(temp::rig_t& rig) {
                 v7Autolayer[i].guidSequence = seq.autolayers[i].guidSequence;
                 v7Autolayer[i].flags        = seq.autolayers[i].flags;
                 v7Autolayer[i].iPose        = seq.autolayers[i].iPose;
-                v7Autolayer[i].iSequence    = seq.autolayers[i].iSequence;
                 v7Autolayer[i].start        = seq.autolayers[i].start;
                 v7Autolayer[i].end          = seq.autolayers[i].end;
                 v7Autolayer[i].peak         = seq.autolayers[i].peak;
@@ -1408,6 +1418,118 @@ void WriteRSEQ_v7(temp::rig_t& rig) {
     print("\n");
 }
 
+// IK rules with their error tracks, inline after the animdesc. v11 (S21) and v13 (S30) share the
+// 112-byte record; every offset is short-encoded, relative to the animdesc or to its rule.
+template<typename TAnimDesc>
+static char* WriteIkRulesInline(char* pData, TAnimDesc* animDesc, const temp::animdesc_t& anim,
+    temp::StringTable<uint16_t>& stringTables) {
+    animDesc->numikrules = static_cast<uint16_t>(anim.ikrules.size());
+    pData = EmitShortOffset(pData, animDesc, animDesc->ikruleindex);
+    auto* v11Ikrule = reinterpret_cast<anim::v11::mstudioikrule_t*>(pData);
+
+    for (int i = 0; i < (int)anim.ikrules.size(); i++) {
+        const temp::ikrule_t& ikrule = anim.ikrules[i];
+        v11Ikrule[i].chain = static_cast<short>(ikrule.chain);
+        v11Ikrule[i].bone = static_cast<short>(ikrule.bone);
+        v11Ikrule[i].type = static_cast<char>(ikrule.type);
+        v11Ikrule[i].slot = static_cast<char>(ikrule.slot);
+        v11Ikrule[i].sectionframes = static_cast<uint16_t>(ikrule.sectionframes);
+        for (int j = 0; j < 6; j++) v11Ikrule[i].scale[j] = ikrule.scale[j];
+        v11Ikrule[i].compressedikerrorindex = 0;
+        v11Ikrule[i].iStart = static_cast<short>(ikrule.iStart);
+        v11Ikrule[i].ikerrorindex = 0;
+        v11Ikrule[i].szattachmentindex = 0;
+        v11Ikrule[i].start = ikrule.start;
+        v11Ikrule[i].peak = ikrule.peak;
+        v11Ikrule[i].tail = ikrule.tail;
+        v11Ikrule[i].end = ikrule.end;
+        v11Ikrule[i].contact = ikrule.contact;
+        v11Ikrule[i].drop = ikrule.drop;
+        v11Ikrule[i].top = ikrule.top;
+        v11Ikrule[i].height = ikrule.height;
+        v11Ikrule[i].endHeight = ikrule.endHeight;
+        v11Ikrule[i].radius = ikrule.radius;
+        v11Ikrule[i].floor = ikrule.floor;
+        v11Ikrule[i].pos = ikrule.pos;
+        v11Ikrule[i].q = ikrule.q;
+        if (!ikrule.attachmentname.empty())
+            stringTables.Add(&v11Ikrule[i], &v11Ikrule[i].szattachmentindex, ikrule.attachmentname);
+        pData += sizeof(anim::v11::mstudioikrule_t);
+    }
+
+    for (int i = 0; i < (int)anim.ikrules.size(); i++) {
+        const temp::ikrule_t& ikrule = anim.ikrules[i];
+        pData = EmitShortOffset(pData, &v11Ikrule[i], v11Ikrule[i].compressedikerrorindex);
+        if (!ikrule.sectionframes) continue;
+
+        const int32_t sectioncount = static_cast<int32_t>((float)(anim.numframes - 1) / (float)ikrule.sectionframes) + 1;
+        auto* sectionindices = reinterpret_cast<uint16_t*>(pData);
+        pData += sizeof(uint16_t) * sectioncount;
+
+        Vector3 mn{}, mx{}, mn1{}, mx1{};
+        findMinMaxSIMD(ikrule.ikruledata.pos, 0, anim.numframes, mn, mx);
+        findMinMaxSIMD(ikrule.ikruledata.rot, 0, anim.numframes, mn1, mx1);
+        for (int j = 0; j < 6; j++) {
+            const float v1 = (j < 3)
+                ? std::max({ std::fabs(mx[j]),    std::fabs(mn[j]) })
+                : std::max({ std::fabs(mx1[j - 3]), std::fabs(mn1[j - 3]) });
+            if (v1 > 127.f) v11Ikrule[i].scale[j] = (v1 * 2.f) / 65534.f;
+        }
+
+        uint32_t ikstartframe = 0;
+        for (int section = 0; section < sectioncount; section++) {
+            pData = EmitShortOffset(pData, &v11Ikrule[i], sectionindices[section]);
+            const int sectionframes = GetSectionLength(anim.numframes, ikrule.sectionframes, section);
+            const uint32_t framerange = sectionframes + !(section + 1 == sectioncount);
+            const uint32_t endframe = ikstartframe + framerange;
+
+            auto* offsets = reinterpret_cast<int16_t*>(pData);
+            pData += 6 * sizeof(int16_t);
+
+            for (int idx = 0; idx < 3; idx++) {
+                offsets[idx] = static_cast<int16_t>(pData - (char*)offsets);
+                WriteAnimData(pData, ikrule.ikruledata.pos, ikstartframe, endframe, idx, ikrule.scale[idx]);
+            }
+            for (int idx = 0; idx < 3; idx++) {
+                offsets[idx + 3] = static_cast<int16_t>(pData - (char*)offsets);
+                WriteAnimData(pData, ikrule.ikruledata.rot, ikstartframe, endframe, idx, ikrule.scale[idx + 3]);
+            }
+            ikstartframe += sectionframes;
+        }
+    }
+
+    // IK_GROUND rules are sampled from the uncompressed error array: the v11 runtime
+    // indexes ikerrorindex + 28 * (frame - iStart) and only falls back to the compressed
+    // track when that pointer is null, so a zero ikerrorindex reads near-null memory.
+    // One record per frame plus the frame after the last, for interpolation.
+    for (int i = 0; i < (int)anim.ikrules.size(); i++) {
+        const temp::ikrule_t& ikrule = anim.ikrules[i];
+        if (ikrule.type != 3)
+            continue;
+
+        while ((pData - (char*)&v11Ikrule[i]) & 3)
+            *pData++ = 0;
+        pData = EmitShortOffset(pData, &v11Ikrule[i], v11Ikrule[i].ikerrorindex);
+
+        // ikruledata is stored at absolute frame iStart + local frame.
+        const int have = static_cast<int>(std::min(ikrule.ikruledata.pos.size(), ikrule.ikruledata.rot.size()));
+        const int count = std::max(std::max(anim.numframes, 1), have - ikrule.iStart) + 1;
+        for (int f = 0; f < count; f++) {
+            Vector3 pos{};
+            Quaternion q{ 0.f, 0.f, 0.f, 1.f };
+            if (have > 0) {
+                const int src = std::clamp(ikrule.iStart + f, 0, have - 1);
+                pos = ikrule.ikruledata.pos[src];
+                AngleQuaternion(ikrule.ikruledata.rot[src], q);
+            }
+            memcpy(pData, &pos, sizeof(Vector3));
+            memcpy(pData + sizeof(Vector3), &q, sizeof(Quaternion));
+            pData += sizeof(Vector3) + sizeof(Quaternion);
+        }
+    }
+    return pData;
+}
+
 // ============================================================================
 //  WriteRSEQ_v11
 // ============================================================================
@@ -1606,112 +1728,8 @@ void WriteRSEQ_v11(temp::rig_t& rig) {
 
                 if (!anim.ikrules.empty()) {
                     v11SeqDesc->numikrules = std::max((int)v11SeqDesc->numikrules, (int)anim.ikrules.size());
-                    animDesc->numikrules = static_cast<uint16_t>(anim.ikrules.size());
-                    pData = EmitShortOffset(pData, animDesc, animDesc->ikruleindex);
-                    auto* v11Ikrule = reinterpret_cast<anim::v11::mstudioikrule_t*>(pData);
-
-                    for (int i = 0; i < (int)anim.ikrules.size(); i++) {
-                        const temp::ikrule_t& ikrule = anim.ikrules[i];
-                        v11Ikrule[i].chain = static_cast<short>(ikrule.chain);
-                        v11Ikrule[i].bone = static_cast<short>(ikrule.bone);
-                        v11Ikrule[i].type = static_cast<char>(ikrule.type);
-                        v11Ikrule[i].slot = static_cast<char>(ikrule.slot);
-                        v11Ikrule[i].sectionframes = static_cast<uint16_t>(ikrule.sectionframes);
-                        for (int j = 0; j < 6; j++) v11Ikrule[i].scale[j] = ikrule.scale[j];
-                        v11Ikrule[i].compressedikerrorindex = 0;
-                        v11Ikrule[i].iStart = static_cast<short>(ikrule.iStart);
-                        v11Ikrule[i].ikerrorindex = 0;
-                        v11Ikrule[i].szattachmentindex = 0;
-                        v11Ikrule[i].start = ikrule.start;
-                        v11Ikrule[i].peak = ikrule.peak;
-                        v11Ikrule[i].tail = ikrule.tail;
-                        v11Ikrule[i].end = ikrule.end;
-                        v11Ikrule[i].contact = ikrule.contact;
-                        v11Ikrule[i].drop = ikrule.drop;
-                        v11Ikrule[i].top = ikrule.top;
-                        v11Ikrule[i].height = ikrule.height;
-                        v11Ikrule[i].endHeight = ikrule.endHeight;
-                        v11Ikrule[i].radius = ikrule.radius;
-                        v11Ikrule[i].floor = ikrule.floor;
-                        v11Ikrule[i].pos = ikrule.pos;
-                        v11Ikrule[i].q = ikrule.q;
-                        if (!ikrule.attachmentname.empty())
-                            stringTables.Add(&v11Ikrule[i], &v11Ikrule[i].szattachmentindex, ikrule.attachmentname);
-                        pData += sizeof(anim::v11::mstudioikrule_t);
-                    }
-
-                    for (int i = 0; i < (int)anim.ikrules.size(); i++) {
-                        const temp::ikrule_t& ikrule = anim.ikrules[i];
-                        pData = EmitShortOffset(pData, &v11Ikrule[i], v11Ikrule[i].compressedikerrorindex);
-                        if (!ikrule.sectionframes) continue;
-
-                        const int32_t sectioncount = static_cast<int32_t>((float)(anim.numframes - 1) / (float)ikrule.sectionframes) + 1;
-                        auto* sectionindices = reinterpret_cast<uint16_t*>(pData);
-                        pData += sizeof(uint16_t) * sectioncount;
-
-                        Vector3 mn{}, mx{}, mn1{}, mx1{};
-                        findMinMaxSIMD(ikrule.ikruledata.pos, 0, anim.numframes, mn, mx);
-                        findMinMaxSIMD(ikrule.ikruledata.rot, 0, anim.numframes, mn1, mx1);
-                        for (int j = 0; j < 6; j++) {
-                            const float v1 = (j < 3)
-                                ? std::max({ std::fabs(mx[j]),    std::fabs(mn[j]) })
-                                : std::max({ std::fabs(mx1[j - 3]), std::fabs(mn1[j - 3]) });
-                            if (v1 > 127.f) v11Ikrule[i].scale[j] = (v1 * 2.f) / 65534.f;
-                        }
-
-                        uint32_t ikstartframe = 0;
-                        for (int section = 0; section < sectioncount; section++) {
-                            pData = EmitShortOffset(pData, &v11Ikrule[i], sectionindices[section]);
-                            const int sectionframes = GetSectionLength(anim.numframes, ikrule.sectionframes, section);
-                            const uint32_t framerange = sectionframes + !(section + 1 == sectioncount);
-                            const uint32_t endframe = ikstartframe + framerange;
-
-                            auto* offsets = reinterpret_cast<int16_t*>(pData);
-                            pData += 6 * sizeof(int16_t);
-
-                            for (int idx = 0; idx < 3; idx++) {
-                                offsets[idx] = static_cast<int16_t>(pData - (char*)offsets);
-                                WriteAnimData(pData, ikrule.ikruledata.pos, ikstartframe, endframe, idx, ikrule.scale[idx]);
-                            }
-                            for (int idx = 0; idx < 3; idx++) {
-                                offsets[idx + 3] = static_cast<int16_t>(pData - (char*)offsets);
-                                WriteAnimData(pData, ikrule.ikruledata.rot, ikstartframe, endframe, idx, ikrule.scale[idx + 3]);
-                            }
-                            ikstartframe += sectionframes;
-                        }
-                    }
-
-                    // IK_GROUND rules are sampled from the uncompressed error array: the v11 runtime
-                    // indexes ikerrorindex + 28 * (frame - iStart) and only falls back to the compressed
-                    // track when that pointer is null, so a zero ikerrorindex reads near-null memory.
-                    // One record per frame plus the frame after the last, for interpolation.
-                    for (int i = 0; i < (int)anim.ikrules.size(); i++) {
-                        const temp::ikrule_t& ikrule = anim.ikrules[i];
-                        if (ikrule.type != 3)
-                            continue;
-
-                        while ((pData - (char*)&v11Ikrule[i]) & 3)
-                            *pData++ = 0;
-                        pData = EmitShortOffset(pData, &v11Ikrule[i], v11Ikrule[i].ikerrorindex);
-
-                        // ikruledata is stored at absolute frame iStart + local frame.
-                        const int have = static_cast<int>(std::min(ikrule.ikruledata.pos.size(), ikrule.ikruledata.rot.size()));
-                        const int count = std::max(std::max(anim.numframes, 1), have - ikrule.iStart) + 1;
-                        for (int f = 0; f < count; f++) {
-                            Vector3 pos{};
-                            Quaternion q{ 0.f, 0.f, 0.f, 1.f };
-                            if (have > 0) {
-                                const int src = std::clamp(ikrule.iStart + f, 0, have - 1);
-                                pos = ikrule.ikruledata.pos[src];
-                                AngleQuaternion(ikrule.ikruledata.rot[src], q);
-                            }
-                            memcpy(pData, &pos, sizeof(Vector3));
-                            memcpy(pData + sizeof(Vector3), &q, sizeof(Quaternion));
-                            pData += sizeof(Vector3) + sizeof(Quaternion);
-                        }
-                    }
+                    pData = WriteIkRulesInline(pData, animDesc, anim, stringTables);
                 }
-
                 animDesc->animindex = static_cast<int32_t>(pData - (char*)animDesc);
 
                 if (bClassicTranscode) {
@@ -1919,6 +1937,428 @@ void WriteRSEQ_v11(temp::rig_t& rig) {
 
             {
                 std::lock_guard<std::mutex> lock(mutex);
+                seq.anims.clear();
+            }
+        }));
+        if (g_VerboseLevel == 1) bar.AddAndPrint();
+    }
+    for (auto& t : tasks) t.get();
+    print("\n");
+}
+
+// ============================================================================
+//  WriteRSEQ_v13 -- S30 aseq (v13 seqdesc + v13 animdesc, payload in .asqd)
+// ============================================================================
+
+static void SetBoneFlag6(char* pBFA, int bone, uint8_t flag) {
+    const uint32_t bit = static_cast<uint32_t>(bone) * 6u;
+    const uint32_t shift = bit % 8u;
+    const uint32_t v = static_cast<uint32_t>(flag & 0x3F) << shift;
+    pBFA[bit / 8] |= static_cast<char>(v & 0xFF);
+    if (shift > 2) pBFA[bit / 8 + 1] |= static_cast<char>(v >> 8);
+}
+
+static uint64_t AsqdGuidFor(const std::string& seqName, const std::string& animName) {
+    uint64_t h = 0xCBF29CE484222325ull;
+    for (const char c : seqName + "/" + animName) {
+        h ^= static_cast<uint8_t>(c);
+        h *= 0x100000001B3ull;
+    }
+    return h ? h : 1;
+}
+
+void WriteRSEQ_v13(temp::rig_t& rig) {
+    ProgressBar bar(rig.sequences.size());
+    std::vector<std::future<void>> tasks;
+    std::mutex mutex;
+
+    if ((g_VerboseLevel == 1) && !rig.sequences.empty()) bar.Print();
+
+    tasks.reserve(rig.sequences.size());
+    for (auto& seq : rig.sequences) {
+        tasks.push_back(std::async(std::launch::async, [&]() {
+            std::vector<char> buffer(8 * 1024 * 1024, 0);
+            std::vector<char> asqdBuffer(8 * 1024 * 1024, 0);
+            char* pBase = buffer.data();
+            char* pData = pBase;
+            temp::StringTable<uint16_t> stringTables{};
+            stringTables.Init();
+
+            const int nbones = static_cast<int>(rig.bones.size());
+            uint16_t maxIkRules = 0;
+            for (const auto& a : seq.anims)
+                maxIkRules = std::max({ maxIkRules, a.srcNumIkRules, static_cast<uint16_t>(a.ikrules.size()) });
+
+            auto* seqDesc = reinterpret_cast<anim::v13::mstudioseqdesc_t*>(pData);
+            stringTables.Add(seqDesc, &seqDesc->szlabelindex,        seq.name);
+            stringTables.Add(seqDesc, &seqDesc->szactivitynameindex, seq.activityname);
+            seqDesc->flags                = seq.flags;
+            seqDesc->activity             = static_cast<int16_t>(seq.activity);
+            seqDesc->actweight            = static_cast<uint16_t>(seq.actweight);
+            seqDesc->bbmin                = seq.bbmin;
+            seqDesc->bbmax                = seq.bbmax;
+            seqDesc->numblends            = static_cast<uint16_t>(seq.blends.size());
+            seqDesc->groupsize[0]         = static_cast<uint8_t>(seq.groupsize[0]);
+            seqDesc->groupsize[1]         = static_cast<uint8_t>(seq.groupsize[1]);
+            seqDesc->paramindex[0]        = static_cast<int16_t>(seq.paramindex[0]);
+            seqDesc->paramindex[1]        = static_cast<int16_t>(seq.paramindex[1]);
+            seqDesc->paramstart[0]        = seq.paramstart[0];
+            seqDesc->paramstart[1]        = seq.paramstart[1];
+            seqDesc->paramend[0]          = seq.paramend[0];
+            seqDesc->paramend[1]          = seq.paramend[1];
+            seqDesc->fadeintime           = seq.fadeintime;
+            seqDesc->fadeouttime          = seq.fadeouttime;
+            seqDesc->localentrynode       = (seq.localentrynode == rig.ignorenode) ? 0 : static_cast<uint16_t>(seq.localentrynode);
+            seqDesc->localexitnode        = (seq.localexitnode  == rig.ignorenode) ? 0 : static_cast<uint16_t>(seq.localexitnode);
+            seqDesc->numikrules           = maxIkRules;
+            seqDesc->numiklocks           = 0;
+            seqDesc->unk_5C               = 0;
+            seqDesc->cycleposeindex       = 0;
+            seqDesc->numautolayers        = static_cast<uint16_t>(seq.autolayers.size());
+            seqDesc->numactivitymodifiers = static_cast<uint16_t>(seq.actmods.size());
+            seqDesc->ikResetMask          = seq.ikResetMask;
+            seqDesc->unk1                 = seq.unk1;
+            seqDesc->weightFixupCount     = 0;
+            seqDesc->noInterpFrameCount   = 0;
+            pData += sizeof(anim::v13::mstudioseqdesc_t);
+
+            verbose("%s\n", seq.name.c_str());
+
+            if (!seq.posekeys.empty()) {
+                pData = EmitShortOffset(pData, pBase, seqDesc->posekeyindex);
+                auto* posekeys = reinterpret_cast<float*>(pData);
+                const int pkcount = (int)seq.posekeys.size();
+                for (int i = 0; i < pkcount; i++) posekeys[i] = seq.posekeys[i];
+                pData += sizeof(float) * pkcount;
+            }
+
+            if (g_SkipEvents) {
+                auto& evts = seq.events;
+                evts.erase(std::remove_if(evts.begin(), evts.end(), [](const temp::seqevent_t& e) {
+                    return e.name == "AE_CL_CREATE_PROP"              ||
+                           e.name == "AE_CL_DESTROY_PROP"             ||
+                           e.name == "AE_CL_SCRIPT_ANIM_WINDOW_BEGIN" ||
+                           e.name == "AE_CL_SCRIPT_ANIM_WINDOW_END";
+                }), evts.end());
+            }
+
+            seqDesc->numevents = static_cast<uint16_t>(seq.events.size());
+            pData = EmitShortOffset(pData, pBase, seqDesc->eventindex);
+            if (seqDesc->numevents) {
+                auto* events = reinterpret_cast<anim::v11::mstudioevent_t*>(pData);
+                const int nevents = (int)seqDesc->numevents;
+                for (int i = 0; i < nevents; i++) {
+                    events[i].cycle = seq.events[i].cycle;
+                    events[i].event = seq.events[i].event;
+                    events[i].type  = seq.events[i].type;
+                    events[i].unk   = 0;
+                    stringTables.Add(&events[i], reinterpret_cast<uint16_t*>(&events[i].szeventindex), seq.events[i].name);
+                    stringTables.Add(&events[i], reinterpret_cast<uint16_t*>(&events[i].optionsindex), seq.events[i].options);
+                }
+            }
+            pData += sizeof(anim::v11::mstudioevent_t) * seqDesc->numevents;
+
+            pData = EmitShortOffset(pData, pBase, seqDesc->autolayerindex);
+            auto* autolayers = reinterpret_cast<anim::v11::mstudioautolayer_t*>(pData);
+            const int nautolayers = (int)seq.autolayers.size();
+            for (int i = 0; i < nautolayers; i++) {
+                autolayers[i].guidSequence = seq.autolayers[i].guidSequence;
+                autolayers[i].iPose        = seq.autolayers[i].iPose;
+                autolayers[i].flags        = seq.autolayers[i].flags;
+                autolayers[i].start        = seq.autolayers[i].start;
+                autolayers[i].peak         = seq.autolayers[i].peak;
+                autolayers[i].tail         = seq.autolayers[i].tail;
+                autolayers[i].end          = seq.autolayers[i].end;
+            }
+            pData += seqDesc->numautolayers * sizeof(anim::v11::mstudioautolayer_t);
+
+            const bool bDefaultWeights = std::all_of(seq.weightlist.begin(), seq.weightlist.end(), [](float w) { return w == 1.0f; });
+            if (bDefaultWeights) {
+                seqDesc->weightlistindex = 3;
+            }
+            else {
+                pData = EmitShortOffset(pData, pBase, seqDesc->weightlistindex);
+                auto* weightList = reinterpret_cast<float*>(pData);
+                for (int i = 0; i < nbones; i++) weightList[i] = seq.weightlist[i];
+                pData += sizeof(float) * nbones;
+            }
+
+            pData = EmitShortOffset(pData, pBase, seqDesc->iklockindex);
+
+            pData = EmitShortOffset(pData, pBase, seqDesc->activitymodifierindex);
+            auto* actmods = reinterpret_cast<anim::v11::mstudioactivitymodifier_t*>(pData);
+            const int nactmods = (int)seq.actmods.size();
+            for (int i = 0; i < nactmods; i++) {
+                stringTables.Add(&actmods[i], &actmods[i].sznameindex, seq.actmods[i].name);
+                actmods[i].negate = seq.actmods[i].negate;
+                actmods[i].pad    = 0;
+            }
+            pData += sizeof(anim::v11::mstudioactivitymodifier_t) * seqDesc->numactivitymodifiers;
+
+            std::vector<std::pair<int, uint16_t>> blends_index_map;
+            pData = EmitShortOffset(pData, pBase, seqDesc->animindexindex);
+            auto* blends = reinterpret_cast<uint16_t*>(pData);
+            pData += sizeof(uint16_t) * seqDesc->numblends;
+
+            std::vector<int> order;
+            for (int u = 0; u < seq.numuniqueblends; u++) order.push_back(u);
+            std::stable_sort(order.begin(), order.end(), [&](int a, int b) {
+                return seq.anims[a].srcAnimDescOffset < seq.anims[b].srcAnimDescOffset;
+            });
+            std::vector<uint16_t> animOffsets(seq.numuniqueblends, 0);
+
+            for (const int u : order) {
+                uint16_t blends_short;
+                ALIGN4(pData);
+                pData = EmitShortOffset(pData, pBase, blends_short);
+                animOffsets[u] = blends_short;
+                auto& anim = seq.anims[u];
+
+                auto* animDesc = reinterpret_cast<anim::v13::mstudioanimdesc_t*>(pData);
+                stringTables.Add(animDesc, &animDesc->sznameindex, anim.name);
+                animDesc->fps                 = anim.fps;
+                animDesc->flags               = anim.flags & ~r5::ANIM_DATAPOINT;
+                animDesc->numframes           = anim.numframes;
+                animDesc->framemovementindex  = 0;
+                animDesc->numikrules          = anim.srcNumIkRules;
+                animDesc->animDataAsset       = 0;
+                animDesc->sectionDataExternal = 0;
+                animDesc->unk1                = 0;
+                // Non-S30 sources are re-sectioned the way retail sections long clips (52-63 frames, stall 16).
+                constexpr int kSectionFrames = 61;
+                const bool bResection = !anim.asqdBfa6 && anim.numframes > kSectionFrames;
+                animDesc->sectionstallframes  = anim.asqdBfa6 ? static_cast<uint16_t>(anim.srcSectionStall) : (bResection ? 16 : 0);
+                animDesc->sectionframes       = anim.asqdBfa6 ? static_cast<uint16_t>(anim.srcSectionFrames) : (bResection ? kSectionFrames : 0);
+                animDesc->sectionindex        = 0;
+                animDesc->ikruleindex         = anim.srcIkRuleIndex;
+
+                pData += sizeof(anim::v13::mstudioanimdesc_t);
+
+                anim.pAnimDesc     = animDesc;
+                anim.pAnimSections = nullptr;
+                anim.numsections   = 1;
+
+                if (anim.flags & ANIM_VALID) {
+                    if (animDesc->sectionframes != 0) {
+                        pData = EmitShortOffset(pData, animDesc, animDesc->sectionindex);
+                        anim.numsections   = GetSectionCount(*animDesc);
+                        anim.pAnimSections = reinterpret_cast<int32_t*>(pData);
+                        pData += sizeof(int32_t) * (anim.numsections - 1);
+                    }
+                }
+                if (!anim.ikrules.empty())
+                    pData = WriteIkRulesInline(pData, animDesc, anim, stringTables);
+            }
+
+            pData = EmitShortOffset(pData, pBase, seqDesc->weightFixupOffset);
+            pData = EmitShortOffset(pData, pBase, seqDesc->noInterpFrameOffset);
+
+            ALIGN2(pData);
+            pData = stringTables.Write(pData);
+
+            std::vector<std::pair<uint64_t, std::vector<char>>> payloads;
+            char* pAsqdBase = asqdBuffer.data();
+
+            for (const int u : order) {
+                temp::animdesc_t anim = seq.anims[u];
+                anim.SubtractBase(nbones, rig, seq.IsAdditive());
+                auto* animDesc = reinterpret_cast<anim::v13::mstudioanimdesc_t*>(anim.pAnimDesc);
+
+                if (!(anim.flags & ANIM_VALID)) continue;
+
+                const bool bClassicTranscode = !(anim.flags & r5::ANIM_DATAPOINT)
+                                             && (anim.numsections == 1 || (anim.srcSectionOffsets.size() + 1 == anim.numsections
+                                                && std::none_of(anim.srcSectionOffsets.begin(), anim.srcSectionOffsets.end(), [](int32_t v) { return v < 0; })))
+                                             && anim.ikrules.empty()
+                                             && anim.asqdBfa6
+                                             && !anim.asqd.buffer.empty()
+                                             && !anim.asqdStub
+                                             && !anim.reencode;
+
+                std::vector<char> blob;
+                uint64_t guid = 0;
+                std::vector<int32_t> sectionOffsets(anim.numsections, 0);
+
+                if (bClassicTranscode) {
+                    if (anim.asqd.buffer.size() < BFA6Size(nbones)) {
+                        print("[!] Error: asqd shorter than its flag array in %s\n", anim.name.c_str());
+                        return;
+                    }
+                    blob.assign(anim.asqd.buffer.begin(), anim.asqd.buffer.end());
+                    for (uint32_t s = 1; s < anim.numsections; s++) sectionOffsets[s] = anim.srcSectionOffsets[s - 1];
+                    guid = anim.asqdGuid ? anim.asqdGuid : AsqdGuidFor(seq.name, anim.name);
+                    verbose("[asqd-transcode] %s: copied %zu bytes verbatim\n", anim.name.c_str(), blob.size());
+                }
+                else {
+                    char* pOut = pAsqdBase;
+                    const uint32_t bfa6 = BFA6Size(nbones);
+                    uint32_t startframe = 0;
+                    for (uint32_t section = 0; section < anim.numsections; section++) {
+                        const uint32_t sectionframes = GetSectionLength(*animDesc, section, anim.numsections);
+                        const bool     bInterpframe  = (section + 1 != anim.numsections);
+                        const uint32_t endframe      = startframe + sectionframes + bInterpframe;
+
+                        sectionOffsets[section] = static_cast<int32_t>(pOut - pAsqdBase);
+                        char* boneflagarray = pOut;
+                        pOut += bfa6;
+                        memset(boneflagarray, 0, bfa6);
+
+                        for (int bone = 0; bone < nbones; bone++) {
+                            auto& animData = anim.animdata[bone];
+                            uint8_t boneFlags = 0;
+
+                            const bool bRawpos = allEqualVector(animData.pos, startframe, endframe);
+                            const bool bRawrot = allEqualVector(animData.rot, startframe, endframe);
+                            const bool bRawscl = allEqualVector(animData.scl, startframe, endframe);
+
+                            const bool bHasPosData = !bRawpos || !animData.pos[startframe].approx_equal({0,0,0});
+                            const bool bHasRotData = !bRawrot || !(seq.IsAdditive() ? animData.rot[startframe].approx_equal({ 0,0,0 }) : animData.rot[startframe].approx_equal(rig.bones[bone].rot));
+                            const bool bHasSclData = !bRawscl || !animData.scl[startframe].approx_equal({0,0,0});
+
+                            if (!bHasPosData && !bHasRotData && !bHasSclData) continue;
+
+                            auto* animRLE = reinterpret_cast<anim::mstudio_rle_anim_t*>(pOut);
+                            pOut += sizeof(anim::mstudio_rle_anim_t);
+
+                            anim::studioanimvalue_ptr_t* animposptr{};
+                            anim::studioanimvalue_ptr_t* animrotptr{};
+                            anim::studioanimvalue_ptr_t* animsclptr{};
+
+                            float posscale = 0.003906369f;
+                            Vector3 maxpos{}, minpos{};
+                            findMinMaxSIMD(animData.pos, startframe, endframe, minpos, maxpos);
+                            const float v1max = std::max({ std::fabs(maxpos.Max()), std::fabs(minpos.Min()) });
+                            if (v1max > 127.f) posscale = (v1max * 2.f) / 65534.f;
+
+                            if (bHasPosData) {
+                                boneFlags |= 0x1;
+                                if (bRawpos) {
+                                    Vector3 val = animData.pos[startframe];
+                                    if (!seq.IsAdditive()) val += rig.bones[bone].pos;
+                                    *(Vector48*)pOut = Pack48(val);
+                                    pOut += sizeof(Vector48);
+                                }
+                                else {
+                                    animRLE->bAnimPosition = true;
+                                    *(float*)pOut = posscale;
+                                    pOut += sizeof(float);
+                                    animposptr = reinterpret_cast<anim::studioanimvalue_ptr_t*>(pOut);
+                                    pOut += sizeof(anim::studioanimvalue_ptr_t);
+                                }
+                            }
+
+                            if (bHasRotData) {
+                                boneFlags |= 0x2;
+                                if (bRawrot) {
+                                    Quaternion q{};
+                                    AngleQuaternion(animData.rot[startframe], q);
+                                    *(Quaternion64*)pOut = PackQuat64(q);
+                                    pOut += sizeof(Quaternion64);
+                                }
+                                else {
+                                    animRLE->bAnimRotation = true;
+                                    animrotptr = reinterpret_cast<anim::studioanimvalue_ptr_t*>(pOut);
+                                    pOut += sizeof(anim::studioanimvalue_ptr_t);
+                                }
+                            }
+
+                            if (bHasSclData) {
+                                boneFlags |= 0x4;
+                                if (bRawscl) {
+                                    Vector3 val = animData.scl[startframe];
+                                    if (!seq.IsAdditive()) val += rig.bones[bone].scl;
+                                    *(Vector48*)pOut = Pack48(val);
+                                    pOut += sizeof(Vector48);
+                                }
+                                else {
+                                    animRLE->bAnimScale = true;
+                                    animsclptr = reinterpret_cast<anim::studioanimvalue_ptr_t*>(pOut);
+                                    pOut += sizeof(anim::studioanimvalue_ptr_t);
+                                }
+                            }
+
+                            if (bHasPosData && !bRawpos) WriteAnim(pOut, animposptr, animData.pos, startframe, endframe, posscale);
+                            if (bHasRotData && !bRawrot) WriteAnim(pOut, animrotptr, animData.rot, startframe, endframe, 0.00019175345f);
+                            if (bHasSclData && !bRawscl) WriteAnim(pOut, animsclptr, animData.scl, startframe, endframe, 0.0030518509f);
+
+                            animRLE->size = (int)(pOut - (char*)animRLE);
+                            SetBoneFlag6(boneflagarray, bone, boneFlags);
+                        }
+                        ALIGN4(pOut);
+                        startframe += sectionframes;
+                    }
+
+                    blob.assign(pAsqdBase, pOut);
+                    // The scratch buffer is reused by every blend of the sequence, and track records set
+                    // only the header and value-pointer bits that apply: leave it zeroed for the next one.
+                    memset(pAsqdBase, 0, static_cast<size_t>(pOut - pAsqdBase));
+                    guid = AsqdGuidFor(seq.name, anim.name);
+                }
+                if (anim.pAnimSections)
+                    for (uint32_t s = 1; s < anim.numsections; s++)
+                        anim.pAnimSections[s - 1] = sectionOffsets[s];
+
+                animDesc->animDataAsset = guid;
+                payloads.push_back({ guid, std::move(blob) });
+
+                if ((anim.flags & r5::ANIM_FRAMEMOVEMENT) && anim.movement.sectionframes != 0) {
+                    ALIGN16(pData);
+                    pData = EmitShortOffset(pData, animDesc, animDesc->framemovementindex);
+                    auto* frameMovement = reinterpret_cast<anim::v7::mstudioframemovement_t*>(pData);
+                    frameMovement->scale         = anim.movement.scale;
+                    frameMovement->sectionframes = anim.movement.sectionframes;
+                    pData += sizeof(anim::v7::mstudioframemovement_t);
+
+                    auto& movementdata = anim.movement.movementdata;
+                    const uint32_t sectioncount = static_cast<uint32_t>((float)(anim.numframes - 1) / (float)anim.movement.sectionframes) + 1;
+                    auto* sectionindices = reinterpret_cast<uint16_t*>(pData);
+                    pData += sizeof(uint16_t) * sectioncount;
+
+                    Vector4 mn{}, mx{};
+                    findMinMaxSIMD(movementdata, 0, (int)movementdata.size(), mn, mx);
+                    for (int idx = 0; idx < 4; idx++) {
+                        const float v1 = std::max({ std::fabs(mx[idx]), std::fabs(mn[idx]) });
+                        if (v1 > 127.f) frameMovement->scale[idx] = (v1 * 2.f) / 65534.f;
+                    }
+
+                    uint32_t fmstartframe = 0;
+                    for (uint32_t section = 0; section < sectioncount; section++) {
+                        pData = EmitShortOffset(pData, frameMovement, sectionindices[section]);
+                        const int      sectionframes = GetSectionLength(anim.numframes, anim.movement.sectionframes, section);
+                        const uint32_t framerange    = sectionframes + !(section + 1 == sectioncount);
+                        const uint32_t endframe      = fmstartframe + framerange;
+
+                        auto* offsets = reinterpret_cast<int16_t*>(pData);
+                        pData += 4 * sizeof(int16_t);
+
+                        for (int idx = 0; idx < 4; idx++) {
+                            if (allEqualVector(movementdata, fmstartframe, endframe, idx, frameMovement->scale[idx]) && movementdata[fmstartframe][idx] == 0) continue;
+                            offsets[idx] = static_cast<int16_t>(pData - (char*)offsets);
+                            WriteAnimData(pData, movementdata, fmstartframe, endframe, idx, frameMovement->scale[idx]);
+                        }
+                        fmstartframe += sectionframes;
+                    }
+                }
+            }
+
+            for (int iter = 0; iter < (int)seqDesc->numblends; iter++)
+                blends[iter] = animOffsets[seq.blends[iter]];
+
+            ALIGN2(pData);
+
+            std::filesystem::create_directories(std::filesystem::path(seq.outpath).parent_path());
+            std::ofstream outRseq(seq.outpath, std::ios::out | std::ios::binary);
+            outRseq.write(pBase, pData - pBase);
+            outRseq.close();
+
+            {
+                std::lock_guard<std::mutex> lock(mutex);
+                const auto asqdDir = (g_Outpath.empty() ? std::filesystem::path(seq.outpath).parent_path() : std::filesystem::path(g_Outpath)) / "animseq_data";
+                std::filesystem::create_directories(asqdDir);
+                for (const auto& [guid, blob] : payloads) {
+                    std::ofstream outAsqd(asqdDir / std::format("0x{:016X}.asqd", guid), std::ios::out | std::ios::binary);
+                    outAsqd.write(blob.data(), static_cast<std::streamsize>(blob.size()));
+                }
                 seq.anims.clear();
             }
         }));

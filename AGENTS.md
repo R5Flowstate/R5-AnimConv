@@ -2,8 +2,9 @@
 
 Human overview: `README.md`.
 
-Writes season **3** or **21**. Default `-o` is **3**. Use **`-o 21`** for S21
-(rrig v17 + rseq v11).
+Writes season **3**, **21** or **30**. Default `-o` is **3**. Use **`-o 21`** for
+S21 (rrig v17 + rseq v11) and **`-o 30`** for S30 (rrig v30 + rseq v13; S30
+aseq v14, payload in `.asqd`).
 
 ## Build
 
@@ -21,7 +22,8 @@ R5-AnimConv.exe <parent_directory> [-i <in>] [-o <out>]
 | flag | meaning |
 |------|---------|
 | `-i` | input season (RSEQ mode, 7–28 and 30, default 28) |
-| `-o` | output season: **3** or **21** (default 3) |
+| `-o` | output season: **3**, **21** or **30** (default 3) |
+| `-noscale` | write no scale tracks |
 | `-outpath` | output dir (default `.\conv\`) |
 | `-ne` | no RePak entry dump |
 | `-skipevents` | drop crashy events |
@@ -30,6 +32,7 @@ R5-AnimConv.exe <parent_directory> [-i <in>] [-o <out>]
 | `-targetrigs <dir>` | remap every clip onto the rig at the same relative path under `<dir>` by bone name, and write against that rig's base pose (use whenever a clip rides a rig the target build already owns) |
 | `-snapconstpos` | constant `def_*` / `jx_c_pov` / `jx_c_neck*` position tracks take the target base; `ja_*` and `jx_c_camera` keep authored offsets |
 | `-collapsepose <param>=<value>[@<seq substring>]` | fix a blend dimension on a pose parameter the target engine never drives |
+| `-label path\|stem` | sequence label = input path relative to the input dir (S30: must equal the aseq asset name, the short-name resolver returns the asset name and then matches labels), or the bare file stem (S3 dedi: rig-extended clips resolve only by label) |
 | `-dumprig <dir>` | JSON bone table of every parsed rig |
 | `-dumptracks <dir>` | JSON of every decoded RLE track (decoder oracle) |
 
@@ -37,6 +40,11 @@ Season map is `src/core/parsers.h`.
 
 - **S21 write (`-o 21`)**: `WriteRRIG_v17` + `WriteRSEQ_v11`.
 - **S21 read (`-i 21`)**: `ParseRRIG_v17` + `ParseRSEQ_v11`.
+- **S30 write (`-o 30`)**: `WriteRRIG_v30` + `WriteRSEQ_v13`. The rig is the
+  244-byte v30 header (u16[8] before `groupHeaderOffset`), the bone-by-name
+  table is u16 per bone and linear bones sit at `linearboneindex`; the aseq is
+  v14 (v13 seqdesc + v13 animdesc) with the payload in `.asqd`.
+- **S30 read (`-i 30`)**: `ParseRRIG_v30` + `ParseRSEQ_v13`.
 - **S3 write (`-o 3`)**: v8 rrig + v7 rseq (dedi).
 - **v13 read (`-i 30`)**: `ParseRRIG_v30` + `ParseRSEQ_v13`. aseq v13 is the
   v12.1 layout with `asqd` payloads whose bone-flag array is **6 bits per
@@ -52,6 +60,9 @@ Season map is `src/core/parsers.h`.
   `animrig/`. `GatherRigPaths` accepts `.rrig` **and** `.rmdl`; a self-rigged
   animated model drives its own seqs via the sibling `.rson`.
 - For S21 client anims: `-o 21`.
+- For S30 client anims: `-o 30`; S30 resolves a short name to the asset name and
+  then matches labels (`-label path|stem`). `-noscale` drops scale tracks that
+  collapse additive layers when S30 stores 0 scale on helper bones.
 - For S3 dedi anims from S21 source: `-i 21 -o 3`.
 - Classic (non-datapoint, single-section, no IK) `.asqd` is copied
   **verbatim**. Datapoint sources re-encode.
@@ -83,4 +94,12 @@ sectioned clips index `table[i]` including slot 0 (last frame is a
 
 - MDL in: v49 (ikrules/movements incomplete), v53.
 - RSEQ in: seasons 7–28 and 30.
-- Out: season 3, season 21.
+- Out: season 3, season 21, season 30.
+
+## Output contract (S30, `-o 30`)
+
+Rig `arig v7`: 244-byte v30 studio header (`u16[8]` before `groupHeaderOffset`),
+u16 bone-by-name table, linear bones at `linearboneindex`. Sequence `aseq v14`:
+v13 seqdesc (116 B) + v13 animdesc (48 B), payload in `.asqd` (asqd v1); IK
+rules inline; sections long re-encoded clips; `.rseq_extn` sections re-encoded
+into the payload.

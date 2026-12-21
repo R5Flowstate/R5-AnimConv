@@ -165,6 +165,13 @@ namespace temp {
 
 		file_t asqd{};
 		bool asqdBfa6 = false; // payload begins with a 6-bit-per-bone flag array (S30 v13)
+		uint64_t asqdGuid = 0; // animDataAsset of the source clip (S30 v13)
+		uint16_t srcNumIkRules = 0;
+		uint16_t srcIkRuleIndex = 0;
+		int32_t srcAnimDescOffset = 0;
+		int32_t srcSectionFrames = 0;
+		uint16_t srcSectionStall = 0;
+		std::vector<int32_t> srcSectionOffsets;
 		bool asqdStub = false; // payload failed the RLE fit check; only the decoded base pose is usable
 		bool reencode = false; // decoded tracks were edited; the source payload no longer describes them
 

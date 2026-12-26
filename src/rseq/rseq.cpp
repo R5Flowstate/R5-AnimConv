@@ -1958,9 +1958,19 @@ static void SetBoneFlag6(char* pBFA, int bone, uint8_t flag) {
     if (shift > 2) pBFA[bit / 8 + 1] |= static_cast<char>(v >> 8);
 }
 
-static uint64_t AsqdGuidFor(const std::string& seqName, const std::string& animName) {
+// Keyed by the output asset path: rigs built from one set of source clips keep the same labels
+// and clip names, and must still get their own payloads.
+static uint64_t AsqdGuidFor(const std::string& outPath, const std::string& seqName, const std::string& animName) {
+    std::string asset = outPath;
+    std::transform(asset.begin(), asset.end(), asset.begin(), [](unsigned char c) {
+        return c == '\\' ? '/' : static_cast<char>(std::tolower(c));
+    });
+    const size_t root = asset.find("animseq");
+    const size_t dir  = root == std::string::npos ? std::string::npos : asset.rfind('/', root);
+    if (root != std::string::npos) asset.erase(0, dir == std::string::npos ? 0 : dir + 1);
+
     uint64_t h = 0xCBF29CE484222325ull;
-    for (const char c : seqName + "/" + animName) {
+    for (const char c : asset + "/" + seqName + "/" + animName) {
         h ^= static_cast<uint8_t>(c);
         h *= 0x100000001B3ull;
     }
@@ -2186,7 +2196,7 @@ void WriteRSEQ_v13(temp::rig_t& rig) {
                     }
                     blob.assign(anim.asqd.buffer.begin(), anim.asqd.buffer.end());
                     for (uint32_t s = 1; s < anim.numsections; s++) sectionOffsets[s] = anim.srcSectionOffsets[s - 1];
-                    guid = anim.asqdGuid ? anim.asqdGuid : AsqdGuidFor(seq.name, anim.name);
+                    guid = anim.asqdGuid ? anim.asqdGuid : AsqdGuidFor(seq.outpath, seq.name, anim.name);
                     verbose("[asqd-transcode] %s: copied %zu bytes verbatim\n", anim.name.c_str(), blob.size());
                 }
                 else {
@@ -2292,7 +2302,7 @@ void WriteRSEQ_v13(temp::rig_t& rig) {
                     // The scratch buffer is reused by every blend of the sequence, and track records set
                     // only the header and value-pointer bits that apply: leave it zeroed for the next one.
                     memset(pAsqdBase, 0, static_cast<size_t>(pOut - pAsqdBase));
-                    guid = AsqdGuidFor(seq.name, anim.name);
+                    guid = AsqdGuidFor(seq.outpath, seq.name, anim.name);
                 }
                 if (anim.pAnimSections)
                     for (uint32_t s = 1; s < anim.numsections; s++)
